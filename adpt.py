@@ -59,6 +59,77 @@ def F(cli, label, src="", type="text", required=False, default=False):
             "required": required, "default": default}
 
 
+class HintEntry(ttk.Entry):
+    """Entry that displays greyed sample text when empty and unfocused,
+    while keeping its StringVar clean (empty) so the placeholder never
+    leaks into built commands. Does NOT use textvariable binding; it syncs
+    the var manually so delete/insert of the hint can't pollute it."""
+
+    NORMAL_FG = "#111111"
+    HINT_FG = "#9aa0a6"
+
+    def __init__(self, master, var, placeholder, secret=False, **kw):
+        super().__init__(master, **kw)
+        self._var = var
+        self._ph = placeholder
+        self._secret = secret
+        self._active = False      # True while showing the hint
+        self._syncing = False
+        self.bind("<FocusIn>", self._focus_in)
+        self.bind("<FocusOut>", self._focus_out)
+        self.bind("<KeyRelease>", self._key)
+        var.trace_add("write", self._var_changed)
+        if var.get().strip():
+            self._render(var.get(), hint=False)
+        else:
+            self._render(self._ph, hint=True)
+
+    def _render(self, text, hint):
+        self._syncing = True
+        self.delete(0, "end")
+        self.insert(0, text)
+        self.configure(foreground=self.HINT_FG if hint else self.NORMAL_FG)
+        if self._secret:
+            self.configure(show="" if hint else "*")
+        self._active = hint
+        self._syncing = False
+
+    def _var_changed(self, *_a):
+        if self._syncing:
+            return
+        v = self._var.get()
+        if v.strip():
+            self._render(v, hint=False)
+        else:
+            try:
+                focused = self.focus_get() is self
+            except Exception:  # noqa: BLE001
+                focused = False
+            if not focused:
+                self._render(self._ph, hint=True)
+
+    def _focus_in(self, _e):
+        if self._active:
+            self._render("", hint=False)
+
+    def _focus_out(self, _e):
+        if not self.get().strip():
+            self._syncing = True
+            self._var.set("")
+            self._syncing = False
+            self._render(self._ph, hint=True)
+
+    def _key(self, _e):
+        if self._active and self.get() != self._ph:
+            self._active = False
+            self.configure(foreground=self.NORMAL_FG)
+            if self._secret:
+                self.configure(show="*")
+        self._syncing = True
+        self._var.set("" if self._active else self.get())
+        self._syncing = False
+
+
 # ---- netexec recon module sets -------------------------------------- #
 DEFAULT_SMB_MODULES = "gpp_password,gpp_autologin,enum_av,enum_dns,maq"
 DEFAULT_LDAP_MODULES = "get-desc-users,maq,adcs,ldap-checker"
@@ -440,7 +511,8 @@ class ADPentestToolkit:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("AD Pentest Toolkit")
-        self.root.geometry("1200x980")
+        self.root.geometry("1220x1040")
+        self.root.minsize(960, 640)
 
         # shared config
         self.nxc_bin = tk.StringVar(value=detect_nxc())
@@ -485,41 +557,50 @@ class ADPentestToolkit:
         self._running = False
 
         self._build_config_panel()
+        self.main_paned = ttk.PanedWindow(self.root, orient="vertical")
+        self.main_paned.pack(fill="both", expand=True, padx=8, pady=4)
         self._build_tabs()
         self._build_console()
         self.root.after(100, self._poll)
+        self.root.after(300, self._init_sash)
 
     # ---------------- config panel ---------------- #
     def _build_config_panel(self):
         f = ttk.LabelFrame(self.root, text="Target & Credentials (shared)")
         f.pack(fill="x", padx=8, pady=6)
 
-        def entry(parent, label, var, r, w=34, browse=None, show=None):
+        def entry(parent, label, var, r, w=34, browse=None, show=None, ph=None, secret=False):
             ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", padx=4, pady=2)
-            ttk.Entry(parent, textvariable=var, width=w, show=show).grid(row=r, column=1, sticky="w", padx=4, pady=2)
+            if ph:
+                e = HintEntry(parent, var, ph, secret=secret, width=w)
+            else:
+                e = ttk.Entry(parent, textvariable=var, width=w, show=show)
+            e.grid(row=r, column=1, sticky="w", padx=4, pady=2)
             if browse == "file":
                 ttk.Button(parent, text="...", width=3, command=lambda v=var: self._pick_file(v)).grid(row=r, column=2, padx=2)
             elif browse == "dir":
                 ttk.Button(parent, text="...", width=3, command=lambda v=var: self._pick_dir(v)).grid(row=r, column=2, padx=2)
 
         left = ttk.Frame(f); left.grid(row=0, column=0, sticky="nw", padx=6, pady=2)
-        entry(left, "Target / CIDR / file", self.target_ip, 0, browse="file")
-        entry(left, "DC IP", self.dc_ip, 1)
-        entry(left, "Domain", self.domain, 2)
+        entry(left, "Target / CIDR / file", self.target_ip, 0, browse="file",
+              ph="10.10.10.15  |  10.10.10.0/24  |  targets.txt")
+        entry(left, "DC IP", self.dc_ip, 1, ph="10.10.10.10")
+        entry(left, "Domain", self.domain, 2, ph="corp.local")
         entry(left, "netexec bin", self.nxc_bin, 3)
 
         mid = ttk.Frame(f); mid.grid(row=0, column=1, sticky="nw", padx=14, pady=2)
-        entry(mid, "Single user", self.single_user, 0)
-        entry(mid, "Single pass", self.single_pass, 1, show="*")
-        entry(mid, "NT hash (PtH)", self.nt_hash, 2)
+        entry(mid, "Single user", self.single_user, 0, ph="administrator")
+        entry(mid, "Single pass", self.single_pass, 1, secret=True, ph="Password123!")
+        entry(mid, "NT hash (PtH)", self.nt_hash, 2,
+              ph="31d6...  or  aad3b435...:31d6cfe0...")
         ttk.Checkbutton(mid, text="Kerberos (-k)", variable=self.use_kerb).grid(row=3, column=0, sticky="w", padx=4)
         ttk.Checkbutton(mid, text="-no-pass", variable=self.no_pass).grid(row=3, column=1, sticky="w")
 
         right = ttk.Frame(f); right.grid(row=0, column=2, sticky="nw", padx=14, pady=2)
-        entry(right, "User list", self.userlist, 0, browse="file")
-        entry(right, "Password list", self.passlist, 1, browse="file")
+        entry(right, "User list", self.userlist, 0, browse="file", ph="/path/to/users.txt")
+        entry(right, "Password list", self.passlist, 1, browse="file", ph="/path/to/passwords.txt")
         entry(right, "Output dir", self.outdir, 2, browse="dir")
-        entry(right, "Terminal cmd (opt)", self.term_cmd, 3)
+        entry(right, "Terminal cmd (opt)", self.term_cmd, 3, ph="gnome-terminal -- bash {script}")
 
     def _pick_file(self, var):
         p = filedialog.askopenfilename()
@@ -533,8 +614,10 @@ class ADPentestToolkit:
 
     # ---------------- tabs ---------------- #
     def _build_tabs(self):
-        self.nb = ttk.Notebook(self.root)
-        self.nb.pack(fill="both", expand=False, padx=8, pady=4)
+        nb_holder = ttk.Frame(self.main_paned)
+        self.nb = ttk.Notebook(nb_holder)
+        self.nb.pack(fill="both", expand=True)
+        self.main_paned.add(nb_holder, weight=3)
         self.recon_tab = ttk.Frame(self.nb)
         self.exploit_tab = ttk.Frame(self.nb)
         self.persist_tab = ttk.Frame(self.nb)
@@ -1069,10 +1152,17 @@ class ADPentestToolkit:
             finally:
                 self._logfile = None
 
+    def _init_sash(self):
+        try:
+            h = self.main_paned.winfo_height()
+            if h > 200:
+                self.main_paned.sashpos(0, int(h * 0.58))
+        except Exception:  # noqa: BLE001
+            pass
+
     def _build_console(self):
-        f = ttk.LabelFrame(self.root, text="Output")
-        f.pack(fill="both", expand=True, padx=8, pady=6)
-        self.console = scrolledtext.ScrolledText(f, wrap="word", height=12,
+        f = ttk.LabelFrame(self.main_paned, text="Output (drag the divider above to resize)")
+        self.console = scrolledtext.ScrolledText(f, wrap="word", height=16,
                                                  bg="#101418", fg="#d6e2ea",
                                                  insertbackground="#d6e2ea",
                                                  font=("Menlo", 10))
@@ -1080,6 +1170,7 @@ class ADPentestToolkit:
         cbar = ttk.Frame(f); cbar.pack(fill="x")
         ttk.Button(cbar, text="Clear console",
                    command=lambda: self.console.delete("1.0", "end")).pack(side="right", padx=4, pady=2)
+        self.main_paned.add(f, weight=2)
 
 
 def main():
